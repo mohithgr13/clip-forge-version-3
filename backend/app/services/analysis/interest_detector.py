@@ -99,32 +99,33 @@ _TRAILING_INCOMPLETE_RE = re.compile(
 
 def _load_audio_energy_envelope(audio_path: Optional[str]) -> Tuple[np.ndarray, float]:
     """Compute 0.5-second RMS energy envelope from WAV for emphasis contrast detection."""
-    if not audio_path:
-        return np.array([], dtype=np.float32), 0.5
-    try:
-        with wave.open(audio_path, "rb") as wf:
-            sr = wf.getframerate()
-            ch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            frames = wf.readframes(wf.getnframes())
-        if sw != 2 or not frames:
-            return np.array([], dtype=np.float32), 0.5
-        pcm = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-        if ch > 1:
-            pcm = pcm.reshape(-1, ch).mean(axis=1)
-        hop = max(1, int(sr * 0.5))
-        n_bins = len(pcm) // hop
-        if n_bins < 2:
-            return np.array([], dtype=np.float32), 0.5
-        trimmed = pcm[: n_bins * hop].reshape(n_bins, hop)
-        rms = np.sqrt(np.mean(trimmed ** 2, axis=1))
-        return rms, 0.5
-    except Exception:
-        return np.array([], dtype=np.float32), 0.5
+    if audio_path:
+        try:
+            with wave.open(audio_path, "rb") as wav:
+                if wav.getsampwidth() == 2:
+                    channels = wav.getnchannels()
+                    hop = max(1, int(wav.getframerate() * 0.5))
+                    rms = []
+                    # Whole RMS bins preserve the same samples and reductions at each block boundary.
+                    while block := wav.readframes(64 * hop):
+                        pcm = np.frombuffer(block, dtype=np.int16).astype(np.float32) / 32768.0
+                        if channels > 1:
+                            pcm = pcm.reshape(-1, channels).mean(axis=1)
+                        n_bins = len(pcm) // hop
+                        if n_bins:
+                            samples = pcm[: n_bins * hop].reshape(n_bins, hop)
+                            rms.append(np.sqrt(np.mean(samples ** 2, axis=1)))
+                    if rms:
+                        envelope = np.concatenate(rms)
+                        if len(envelope) >= 2:
+                            return envelope, 0.5
+        except (OSError, EOFError, ValueError, wave.Error):
+            pass
+    return np.array([], dtype=np.float32), 0.5
 
 
 def _window_energy_dynamics(
-    rms: np.ndarray, hop_sec: float, start: float, end: float
+    rms: np.ndarray, hop_sec: float, global_med: float, start: float, end: float
 ) -> float:
     """Score vocal/audio dynamic lift inside [start, end] (clamped 0-2 bonus)."""
     if len(rms) < 4:
@@ -134,7 +135,6 @@ def _window_energy_dynamics(
     seg_rms = rms[i0:i1]
     if len(seg_rms) < 3:
         return 1.0
-    global_med = float(np.median(rms)) + 1e-5
     peak_ratio = float(np.percentile(seg_rms, 90)) / global_med
     contrast = float(np.std(seg_rms)) / (float(np.mean(seg_rms)) + 1e-5)
     return min(2.0, max(0.2, 0.6 * min(peak_ratio, 2.5) + 1.2 * min(contrast, 1.0)))
@@ -213,6 +213,7 @@ def _score_window(
     duration: float,
     rms_env: np.ndarray,
     hop_sec: float,
+    global_med: float,
 ) -> Dict[str, Any]:
     """Score a context window across all 6 engagement criteria (0-10) -> 0-100 score."""
     text = " ".join(s["text"] for s in sentences).strip()
@@ -252,7 +253,7 @@ def _score_window(
     hook = max(1.0, min(10.0, hook))
 
     # 2. Emotional Intensity (0-10)
-    energy_lift = _window_energy_dynamics(rms_env, hop_sec, sentences[0]["start"], sentences[-1]["end"])
+    energy_lift = _window_energy_dynamics(rms_env, hop_sec, global_med, sentences[0]["start"], sentences[-1]["end"])
     emotional = 2.8 + emotional_hits * 2.0 + thrill_hits * 1.4 + min(2.0, text.count("!") * 1.0) + (energy_lift - 0.8)
     emotional = max(1.0, min(10.0, emotional))
 
@@ -356,6 +357,7 @@ def _build_clip_windows(
         return []
 
     rms_env, hop_sec = _load_audio_energy_envelope(audio_path)
+    global_med = float(np.median(rms_env)) + 1e-5 if len(rms_env) else 1e-5
     total_span = sentences[-1]["end"] - sentences[0]["start"]
     effective_min = (
         min(min_duration, max(4, int(total_span * 0.75)))
@@ -383,7 +385,7 @@ def _build_clip_windows(
                 "start_time": start, "end_time": end, "duration": length,
                 "text": " ".join(part["text"] for part in window),
                 "hook_quote": window[0]["text"],
-                **_score_window(window, length, rms_env, hop_sec),
+                **_score_window(window, length, rms_env, hop_sec, global_med),
             })
             next_length = length + stride
 
@@ -563,9 +565,12 @@ def _parse_candidate_response(text):
 
 
 async def _call_gemini(prompt: str) -> List[Dict]:
+    from datetime import datetime, timezone
     import httpx
+    from app.core.gemini_usage import record_gemini_request
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.LLM_MODEL}:generateContent"
     async with httpx.AsyncClient(timeout=120) as client:
+        requested_at = datetime.now(timezone.utc)
         resp = await client.post(
             url,
             params={"key": settings.GOOGLE_API_KEY},
@@ -575,6 +580,7 @@ async def _call_gemini(prompt: str) -> List[Dict]:
             },
         )
         resp.raise_for_status()
+        await asyncio.to_thread(record_gemini_request, settings.LLM_MODEL, requested_at)
         parts = resp.json()["candidates"][0]["content"]["parts"]
         text = "\n".join(part.get("text", "") for part in parts if not part.get("thought"))
         return _parse_candidate_response(text)
@@ -655,6 +661,7 @@ async def analyze_transcript(
     post_roll: float = 0.0,
     persist_analysis: bool = False,
     timing: Optional[Dict[str, Any]] = None,
+    scene_task: Optional[asyncio.Task] = None,
 ) -> List[Dict]:
     """
     Identify, score (0-100 across 6 dimensions), and quality-filter top clip candidates.
@@ -696,7 +703,7 @@ async def analyze_transcript(
 
     (speaker_segments, speaker_basis), scene_cuts = await asyncio.gather(
         asyncio.to_thread(identify_speakers, segments, audio_path),
-        asyncio.to_thread(sample_scene_cuts, video_path, effective_duration),
+        scene_task if scene_task is not None else asyncio.to_thread(sample_scene_cuts, video_path, effective_duration),
     )
     if speaker_basis:
         sentences = _merge_to_sentences(speaker_segments)

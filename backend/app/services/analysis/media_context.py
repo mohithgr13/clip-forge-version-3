@@ -86,7 +86,7 @@ def identify_speakers(segments, audio_path):
     ], "acoustic_estimate"
 
 
-def sample_scene_cuts(video_path, duration):
+def sample_scene_cuts(video_path, duration, cancel_event=None):
     """Sample a bounded number of frames for scene-change evidence across the source."""
     if not video_path or duration <= 0 or not Path(video_path).is_file():
         return []
@@ -98,9 +98,31 @@ def sample_scene_cuts(video_path, duration):
         frames, times = [], []
         try:
             stride = max(0.75, duration / 160)
+            fps = (
+                capture.get(cv2.CAP_PROP_FPS)
+                if capture.isOpened() and capture.getBackendName() == "FFMPEG"
+                else 0
+            )
+            scan_nearby = np.isfinite(fps) and fps > 0 and stride <= 1.0
             for time in np.arange(0, duration, stride):
-                capture.set(cv2.CAP_PROP_POS_MSEC, float(time) * 1000)
-                ok, frame = capture.read()
+                if cancel_event is not None and cancel_event.is_set():
+                    return []
+                time_ms = float(time) * 1000
+                ok = False
+                if scan_nearby:
+                    # OpenCV's FFmpeg backend rounds a time seek to this frame index.
+                    target = int((time_ms / 1000) * fps + 0.5)
+                    next_frame = int(capture.get(cv2.CAP_PROP_POS_FRAMES))
+                    gap = target - next_frame
+                    if next_frame > 0 and 0 <= gap <= fps and all(capture.grab() for _ in range(gap)):
+                        ok, frame = capture.read()
+                        ok = (
+                            ok and capture.get(cv2.CAP_PROP_POS_FRAMES) == target + 1
+                            and abs(capture.get(cv2.CAP_PROP_POS_MSEC) - time_ms) <= 1500 / fps
+                        )
+                if not ok:
+                    capture.set(cv2.CAP_PROP_POS_MSEC, time_ms)
+                    ok, frame = capture.read()
                 if ok:
                     frames.append(cv2.resize(frame, (96, 54), interpolation=cv2.INTER_AREA))
                     times.append(float(time))

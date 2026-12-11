@@ -93,6 +93,44 @@ Open http://localhost:3000 to access ClipForge AI.
 5. Wait for AI analysis (1-5 minutes depending on video length)
 6. Browse, edit, and download your generated clips!
 
+## Run with Docker
+
+Install Docker Desktop and start its Linux container engine. From the project root in PowerShell:
+
+```powershell
+if (-not (Test-Path -LiteralPath 'backend/.env')) {
+    Copy-Item backend/.env.example backend/.env
+}
+```
+
+If you already have `backend/.env`, use that file. To use Gemini audio-first clipping, set
+`LLM_PROVIDER=gemini`, `GOOGLE_API_KEY` to your own key, `LLM_MODEL` to a Google AI Studio
+model that accepts audio, and `GEMINI_CLIP_FIRST=true`. Keep `backend/.env` private.
+
+```powershell
+docker compose up --build -d
+```
+
+On Windows, double-click `start-clipforge-docker.bat` after opening Docker Desktop.
+The launcher starts the containers and opens ClipForge in your default browser once it is ready.
+
+Open [ClipForge](http://localhost:3000). The first build downloads dependencies. Whisper
+downloads its models the first time it needs them. Docker keeps the database, uploads, clips,
+and downloaded models in named volumes. This setup creates a separate database for Docker.
+`docker compose down` stops the app and keeps its data.
+
+This setup runs Whisper and FFmpeg on the CPU. It does not enable NVIDIA NVENC or Intel Quick
+Sync inside the containers. If another ClipForge instance already uses ports 3000 and 8000,
+run Docker on different ports:
+
+```powershell
+$env:CLIPFORGE_WEB_PORT = '3001'
+$env:CLIPFORGE_API_PORT = '8001'
+docker compose up --build -d
+```
+
+Open [ClipForge on port 3001](http://localhost:3001) when using those settings.
+
 ## Project Structure
 
 ```

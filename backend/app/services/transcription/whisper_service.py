@@ -1,12 +1,7 @@
-"""ClipForge AI - Parallel Coarse-to-Fine Wave Whisper Transcription Service
+"""Chunk-parallel Whisper transcription with word timing and language routing.
 
-Features:
-- Sub-second acoustic RMS + dynamic contrast ranking across full timeline
-- Stratified timeline coverage for long videos (> 5 min): prioritizes diverse peak chunks
-  across opening, early, middle, and late sections so all requested clips finish < 5 min
-- Wave-by-wave incremental delivery (`on_wave_ready`): caller can analyze, render, and
-  stream new clips immediately after every 2-chunk worker wave instead of waiting for all chunks
-- Bounded CPU worker pool + decoder loop protection (`repetition_penalty`) + chunk cache
+VOD jobs merge all chunks for full-context analysis. Live callers can consume
+partial transcripts. Both use a shared native inference pool and chunk checkpoints.
 """
 import asyncio
 import concurrent.futures
@@ -19,10 +14,10 @@ import unicodedata
 import urllib.parse
 import urllib.request
 import wave
+from functools import lru_cache
 from math import gcd
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from weakref import WeakKeyDictionary
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import numpy as np
 from app.core.config import settings
@@ -33,20 +28,49 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 logger = logging.getLogger("clipforge.whisper")
 
-_model_pool: Dict[Tuple[str, int], List[Any]] = {}
+_models: Dict[Tuple[str, int, int, str, str], Any] = {}
 _pool_lock = threading.Lock()
-_decoder_slots = WeakKeyDictionary()
+_executor_lock = threading.Lock()
+_decode_executors: Dict[int, concurrent.futures.ThreadPoolExecutor] = {}
 
 
-def _decode_slots_for_loop(workers: int) -> asyncio.Queue:
-    loop = asyncio.get_running_loop()
-    if loop not in _decoder_slots:
-        slots = asyncio.Queue()
-        for slot in range(workers):
-            slots.put_nowait(slot)
-        _decoder_slots[loop] = slots
-    return _decoder_slots[loop]
+def _decode_executor(workers: int) -> concurrent.futures.ThreadPoolExecutor:
+    """Share the native decode budget between uploads, live windows, and the editor."""
+    with _executor_lock:
+        if workers not in _decode_executors:
+            _decode_executors[workers] = concurrent.futures.ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="clipforge-whisper"
+            )
+        return _decode_executors[workers]
+
+
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+
+
+@lru_cache(maxsize=1)
+def _windows_physical_cores() -> Optional[int]:
+    from ctypes import byref, create_string_buffer, windll
+    from ctypes.wintypes import DWORD
+    from struct import unpack_from
+
+    query = windll.kernel32.GetLogicalProcessorInformationEx
+    length = DWORD()
+    relation_processor_core = 0
+    query(relation_processor_core, None, byref(length))
+    if not length.value:
+        return None
+    buffer = create_string_buffer(length.value)
+    if not query(relation_processor_core, buffer, byref(length)):
+        return None
+
+    offset = cores = 0
+    while offset + 8 <= length.value:
+        relation, size = unpack_from("<II", buffer, offset)
+        if relation != relation_processor_core or size < 8 or offset + size > length.value:
+            return None
+        offset += size
+        cores += 1
+    return cores if offset == length.value and cores else None
 
 
 def _resolve_worker_topology() -> Tuple[int, int]:
@@ -61,46 +85,47 @@ def _resolve_worker_topology() -> Tuple[int, int]:
         workers = 2
     else:
         workers = 1
-    threads_per_worker = max(1, cpu_count // workers)
-    return workers, threads_per_worker
+    thread_budget = cpu_count
+    if os.name == "nt" and settings.WHISPER_DEVICE == "cpu" and cfg_w == 0 and cpu_count == 4:
+        # Two physical cores handled two single-threaded decoders faster than using
+        # the sibling hardware threads. Keep other CPU and explicit settings intact.
+        try:
+            if _windows_physical_cores() == 2:
+                thread_budget = 2
+        except (AttributeError, OSError):
+            pass
+    return workers, max(1, thread_budget // workers)
 
 
-def _acquire_whisper_model(model_size: Optional[str] = None, threads_per_worker: int = 2, slot: int = 0):
-    """Lazily initialize and reuse one WhisperModel per worker slot."""
+def _acquire_whisper_model(model_size: Optional[str] = None, threads_per_worker: int = 2, workers: int = 1):
+    """Share weights across native Whisper workers without changing the decode settings."""
     size = model_size or settings.WHISPER_MODEL_SIZE
-    key = (size, threads_per_worker)
+    device, compute = settings.WHISPER_DEVICE, settings.WHISPER_COMPUTE_TYPE
+    key = (size, threads_per_worker, workers, device, compute)
+    existing = _models.get(key)
+    if existing is not None:
+        return existing
     with _pool_lock:
-        pool = _model_pool.setdefault(key, [])
-        while len(pool) <= slot:
+        if key not in _models:
             from faster_whisper import WhisperModel
+            kwargs = dict(device=device, compute_type=compute, cpu_threads=threads_per_worker, num_workers=workers)
             try:
-                model = WhisperModel(
-                    size,
-                    device=settings.WHISPER_DEVICE,
-                    compute_type=settings.WHISPER_COMPUTE_TYPE,
-                    cpu_threads=threads_per_worker,
-                    local_files_only=True,
-                )
+                model = WhisperModel(size, **kwargs, local_files_only=True)
             except Exception:
-                model = WhisperModel(
-                    size,
-                    device=settings.WHISPER_DEVICE,
-                    compute_type=settings.WHISPER_COMPUTE_TYPE,
-                    cpu_threads=threads_per_worker,
-                )
-            pool.append(model)
-        return pool[slot]
+                model = WhisperModel(size, **kwargs)
+            _models[key] = model
+        return _models[key]
 
 
-def _acquire_scout_model(threads_per_worker: int = 2, slot: int = 0):
+def _acquire_scout_model(threads_per_worker: int, workers: int):
     """Fast acoustic language scout model (base by default, falling back to primary model)."""
-    scout_sz = getattr(settings, "WHISPER_SCOUT_MODEL", "base") or "base"
-    if scout_sz == "auto":
-        scout_sz = "base"
+    size = settings.WHISPER_SCOUT_MODEL
+    if not size or size == "auto":
+        size = "base"
     try:
-        return _acquire_whisper_model(model_size=scout_sz, threads_per_worker=threads_per_worker, slot=slot)
+        return _acquire_whisper_model(size, threads_per_worker, workers)
     except Exception:
-        return _acquire_whisper_model(model_size=settings.WHISPER_MODEL_SIZE, threads_per_worker=threads_per_worker, slot=slot)
+        return _acquire_whisper_model(None, threads_per_worker, workers)
 
 
 def _normalize_chunk_rms(slice_arr: np.ndarray, target_rms: float = 0.08) -> np.ndarray:
@@ -126,11 +151,6 @@ def _normalize_chunk_rms(slice_arr: np.ndarray, target_rms: float = 0.08) -> np.
                 gain = 0.90 / max(pk, 1e-6)
             out[start : start + win] = seg * gain
     return out
-
-
-def _get_whisper_model(model_size: Optional[str] = None):
-    _, tpw = _resolve_worker_topology()
-    return _acquire_whisper_model(model_size=model_size, threads_per_worker=max(2, tpw), slot=0)
 
 
 def _load_wav_float32(wav_path: str) -> np.ndarray:
@@ -384,20 +404,18 @@ def detect_spoken_language(
     n_samples = len(audio_data)
 
     candidates: List[Tuple[float, int]] = []
-    sec_rms = []
     n_secs = max(1, int(total_duration))
-    for sec in range(n_secs):
-        s_i = sec * sr
-        e_i = min(n_samples, s_i + sr)
-        seg = audio_data[s_i:e_i]
-        rms = float(np.sqrt(np.mean(seg * seg))) if len(seg) else 0.0
-        sec_rms.append(rms)
-
     skip_start = 2 if total_duration > 25.0 else 0
     step = max(12, int(total_duration // 6))
+    # Language selection only scores these anchor windows. Their RMS is identical
+    # without computing a separate per-second envelope for the rest of the file.
     for anchor in range(skip_start, max(skip_start + 1, n_secs - int(win_sec) + 1), step):
         end_sec = min(n_secs, anchor + int(win_sec))
-        avg_r = sum(sec_rms[anchor:end_sec]) / max(1, end_sec - anchor)
+        energies = []
+        for sec in range(anchor, end_sec):
+            samples = audio_data[sec * sr : (sec + 1) * sr]
+            energies.append(float(np.sqrt(np.mean(samples * samples))) if len(samples) else 0.0)
+        avg_r = sum(energies) / max(1, end_sec - anchor)
         if avg_r > 1e-4:
             candidates.append((avg_r, anchor * sr))
 
@@ -439,16 +457,22 @@ def detect_spoken_language(
     return best_lang, conf
 
 
+def _detect_language(model_size, threads, workers, audio_data, duration):
+    model = _acquire_whisper_model(model_size, threads, workers)
+    return detect_spoken_language(model, audio_data, duration)
+
+
 def detect_audio_language_from_file(audio_path: str) -> Tuple[str, float]:
     """Accurately detect primary spoken language directly from a WAV audio file using primary Whisper model."""
     try:
         audio_data = _load_wav_float32(audio_path)
         total_duration = len(audio_data) / 16000.0
-        if len(audio_data) < 1600 or float(np.max(np.abs(audio_data))) < 1e-4:
+        if len(audio_data) < 1600 or max(float(np.max(audio_data)), -float(np.min(audio_data))) < 1e-4:
             return "en", 1.0
-        _, tpw = _resolve_worker_topology()
-        primary_model = _acquire_whisper_model(model_size=settings.WHISPER_MODEL_SIZE, threads_per_worker=max(2, tpw), slot=0)
-        return detect_spoken_language(primary_model, audio_data, total_duration)
+        workers, tpw = _resolve_worker_topology()
+        return _decode_executor(workers).submit(
+            _detect_language, settings.WHISPER_MODEL_SIZE, tpw, workers, audio_data, total_duration
+        ).result()
     except Exception as exc:
         logger.warning("Fast audio language check failed cleanly: %s", exc)
         return "en", 0.5
@@ -552,10 +576,15 @@ def _translate_segments_via_llm(
                 )
                 raw_json = resp.choices[0].message.content
             elif has_gemini:
+                from datetime import datetime, timezone
                 import google.generativeai as genai
+                from app.core.gemini_usage import record_gemini_request
                 genai.configure(api_key=settings.GOOGLE_API_KEY)
-                gm = genai.GenerativeModel(settings.LLM_MODEL or "gemini-2.0-flash")
+                model = settings.LLM_MODEL or "gemini-2.0-flash"
+                gm = genai.GenerativeModel(model)
+                requested_at = datetime.now(timezone.utc)
                 resp = gm.generate_content(prompt)
+                record_gemini_request(model, requested_at)
                 raw_json = resp.text
 
             if not raw_json:
@@ -1018,6 +1047,23 @@ def _finalize_merged_transcript(
     return result
 
 
+def _make_plan(model_size, threads, workers, audio_data, duration, target_language):
+    model = _acquire_whisper_model(model_size, threads, workers)
+    return _resolve_transcription_plan(model, audio_data, duration, target_language)
+
+
+def _decode_chunk(model_size, threads, workers, audio_data, chunk, plan):
+    model = _acquire_whisper_model(model_size, threads, workers)
+    start = max(0, int(chunk["start_sec"] * 16000))
+    end = min(len(audio_data), int(chunk["end_sec"] * 16000))
+    audio_slice = audio_data[start:end]
+    scout = None
+    if plan.get("requested_target", "en") in ("en", "original") and len(audio_slice) >= 12 * 16000:
+        scout = _acquire_scout_model(threads, workers)
+    segments, _ = _transcribe_chunk_adaptive(model, scout, audio_slice, chunk["start_sec"], plan)
+    return segments
+
+
 def _transcribe_sync(
     audio_path: str,
     progress_callback: Optional[Callable[[float, float, float, int], None]] = None,
@@ -1027,12 +1073,14 @@ def _transcribe_sync(
     model_size = settings.WHISPER_MODEL_SIZE
     audio_data = _load_wav_float32(audio_path)
     total_duration = len(audio_data) / 16000.0
-    if len(audio_data) == 0 or float(np.max(np.abs(audio_data))) < 1e-4:
+    if len(audio_data) == 0 or max(float(np.max(audio_data)), -float(np.min(audio_data))) < 1e-4:
         return {"language": "en", "detected_language": "en", "segments": [], "full_text": ""}
 
     workers, tpw = _resolve_worker_topology()
-    primary_model = _acquire_whisper_model(model_size=model_size, threads_per_worker=max(2, tpw), slot=0)
-    plan = _resolve_transcription_plan(primary_model, audio_data, total_duration, target_language=target_language)
+    executor = _decode_executor(workers)
+    plan = executor.submit(
+        _make_plan, model_size, tpw, workers, audio_data, total_duration, target_language
+    ).result()
 
     eff_chunk = _resolve_eff_chunk_size(total_duration)
     overlap_secs = float(getattr(settings, "WHISPER_CHUNK_OVERLAP_SECONDS", 2.0) or 2.0)
@@ -1042,49 +1090,25 @@ def _transcribe_sync(
     chunk_results = _load_chunk_cache(cache_path, model_size, eff_chunk, plan)
     pending = [c for c in chunks if c["idx"] not in chunk_results]
 
-    workers = min(workers, max(1, len(pending))) if pending else 1
     done_sec = sum(c["end_sec"] - c["start_sec"] for c in chunks if c["idx"] in chunk_results)
-
-    if pending:
-        slot_lock = threading.Lock()
-        available_slots = list(range(workers))
-
-        def _worker(c_info: Dict[str, Any]) -> Tuple[int, List[Dict[str, Any]], List[str]]:
-            with slot_lock:
-                slot = available_slots.pop(0) if available_slots else 0
-            try:
-                model = _acquire_whisper_model(model_size=model_size, threads_per_worker=tpw, slot=slot)
-                w_scout = _acquire_scout_model(threads_per_worker=tpw, slot=slot)
-                s_idx = max(0, int(c_info["start_sec"] * 16000))
-                e_idx = min(len(audio_data), int(c_info["end_sec"] * 16000))
-                segs, langs = _transcribe_chunk_adaptive(
-                    model,
-                    w_scout,
-                    audio_data[s_idx:e_idx],
-                    offset_sec=c_info["start_sec"],
-                    plan=plan,
-                )
-                return c_info["idx"], segs, langs
-            finally:
-                with slot_lock:
-                    available_slots.append(slot)
-
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                futs = [ex.submit(_worker, ch) for ch in pending]
-                for fut in concurrent.futures.as_completed(futs):
-                    c_idx, segs, _langs = fut.result()
-                    chunk_results[c_idx] = segs
-                    c_meta = next((c for c in chunks if c["idx"] == c_idx), None)
-                    if c_meta:
-                        done_sec += (c_meta["end_sec"] - c_meta["start_sec"])
-                    _save_chunk_cache(cache_path, model_size, eff_chunk, chunk_results, plan)
-                    if progress_callback and total_duration > 0:
-                        frac = min(1.0, done_sec / total_duration)
-                        total_segs = sum(len(v) for v in chunk_results.values())
-                        progress_callback(frac, min(total_duration, done_sec), total_duration, total_segs)
-        except ImportError:
-            raise RuntimeError("faster-whisper not installed. Run: pip install faster-whisper")
+    futures = {
+        executor.submit(_decode_chunk, model_size, tpw, workers, audio_data, chunk, plan): chunk
+        for chunk in pending
+    }
+    try:
+        for future in concurrent.futures.as_completed(futures):
+            chunk = futures[future]
+            chunk_results[chunk["idx"]] = future.result()
+            done_sec += chunk["end_sec"] - chunk["start_sec"]
+            _save_chunk_cache(cache_path, model_size, eff_chunk, chunk_results, plan)
+            if progress_callback and total_duration > 0:
+                total_segs = sum(map(len, chunk_results.values()))
+                progress_callback(min(1.0, done_sec / total_duration), min(total_duration, done_sec), total_duration, total_segs)
+    except ImportError as exc:
+        raise RuntimeError("faster-whisper not installed. Run: pip install faster-whisper") from exc
+    finally:
+        for future in futures:
+            future.cancel()
 
     if progress_callback and total_duration > 0:
         total_segs = sum(len(v) for v in chunk_results.values())
@@ -1102,31 +1126,22 @@ async def transcribe_audio_progressive(
     priority_budget_seconds: float = 180.0,
     target_language: str = "en",
 ) -> Dict[str, Any]:
-    """
-    Wave-streaming coarse-to-fine parallel transcription:
-    - Scans spoken audio language first (default target 'en', auto-translating non-English audio cleanly)
-    - Executes chunks in waves (2 parallel workers per wave, ~35-50s per wave) locked to one consistent language
-    - Awaits `on_wave_ready(partial_transcript, wave_idx, total_waves)` after each wave.
-    """
+    """Decode the complete source, with wave callbacks for callers requesting partial results."""
     model_size = settings.WHISPER_MODEL_SIZE
     audio_data = await asyncio.to_thread(_load_wav_float32, audio_path)
     total_duration = len(audio_data) / 16000.0
-    if len(audio_data) == 0 or float(np.max(np.abs(audio_data))) < 1e-4:
+    if len(audio_data) == 0 or max(float(np.max(audio_data)), -float(np.min(audio_data))) < 1e-4:
         return {"language": "en", "detected_language": "en", "segments": [], "full_text": ""}
 
     workers, tpw = _resolve_worker_topology()
-    primary_model = await asyncio.to_thread(_acquire_whisper_model, model_size, max(2, tpw), 0)
-    plan = await asyncio.to_thread(
-        _resolve_transcription_plan,
-        primary_model,
-        audio_data,
-        total_duration,
-        target_language,
-    )
-
+    loop = asyncio.get_running_loop()
+    executor = _decode_executor(workers)
     eff_chunk = _resolve_eff_chunk_size(total_duration)
     overlap_secs = float(getattr(settings, "WHISPER_CHUNK_OVERLAP_SECONDS", 2.0) or 2.0)
-    chunks = build_priority_chunks(audio_data, chunk_seconds=eff_chunk, overlap_seconds=overlap_secs)
+    plan, chunks = await asyncio.gather(
+        loop.run_in_executor(executor, _make_plan, model_size, tpw, workers, audio_data, total_duration, target_language),
+        asyncio.to_thread(build_priority_chunks, audio_data, eff_chunk, overlap_secs),
+    )
 
     cache_path = _chunk_cache_path(audio_path, plan)
     chunk_results = await asyncio.to_thread(_load_chunk_cache, cache_path, model_size, eff_chunk, plan)
@@ -1141,8 +1156,10 @@ async def transcribe_audio_progressive(
     ]
     total_waves = len(waves)
 
+    segment_count = sum(map(len, chunk_results.values()))
+
     async def _run_batch(batch: List[Dict[str, Any]]) -> None:
-        nonlocal done_sec
+        nonlocal done_sec, segment_count
         pending = [c for c in batch if c["idx"] not in chunk_results]
         if not pending:
             return
@@ -1151,45 +1168,32 @@ async def transcribe_audio_progressive(
         completed = 0
         failed = False
 
-        def _exec_chunk(c_info: Dict[str, Any], slot: int):
-            model = _acquire_whisper_model(model_size=model_size, threads_per_worker=tpw, slot=slot)
-            scout = _acquire_scout_model(threads_per_worker=tpw, slot=slot)
-            s_idx = max(0, int(c_info["start_sec"] * 16000))
-            e_idx = min(len(audio_data), int(c_info["end_sec"] * 16000))
-            segs, _ = _transcribe_chunk_adaptive(
-                model, scout, audio_data[s_idx:e_idx], offset_sec=c_info["start_sec"], plan=plan
-            )
-            return segs
+        async def consume():
+            nonlocal done_sec, completed, failed, segment_count
+            while not failed:
+                chunk = next(work, None)
+                if chunk is None:
+                    return None
+                try:
+                    segments = await loop.run_in_executor(
+                        executor, _decode_chunk, model_size, tpw, workers, audio_data, chunk, plan
+                    )
+                except Exception as error:
+                    failed = True
+                    return error
+                chunk_results[chunk["idx"]] = segments
+                done_sec += chunk["end_sec"] - chunk["start_sec"]
+                completed += 1
+                segment_count += len(segments)
+                if progress_callback and total_duration > 0:
+                    progress_callback(
+                        min(1.0, done_sec / total_duration), min(total_duration, done_sec),
+                        total_duration, segment_count,
+                    )
+                if completed % 8 == 0:
+                    await asyncio.to_thread(_save_chunk_cache, cache_path, model_size, eff_chunk, dict(chunk_results), plan)
 
-        loop = asyncio.get_running_loop()
-        slots = _decode_slots_for_loop(workers)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=remaining) as executor:
-            async def consume():
-                nonlocal done_sec, completed, failed
-                while not failed:
-                    chunk = next(work, None)
-                    if chunk is None:
-                        return None
-                    slot = await slots.get()
-                    try:
-                        segments = await loop.run_in_executor(executor, _exec_chunk, chunk, slot)
-                    except Exception as error:
-                        failed = True
-                        return error
-                    finally:
-                        slots.put_nowait(slot)
-                    chunk_results[chunk["idx"]] = segments
-                    done_sec += chunk["end_sec"] - chunk["start_sec"]
-                    completed += 1
-                    if progress_callback and total_duration > 0:
-                        progress_callback(
-                            min(1.0, done_sec / total_duration), min(total_duration, done_sec),
-                            total_duration, sum(len(items) for items in chunk_results.values()),
-                        )
-                    if completed % 8 == 0:
-                        await asyncio.to_thread(_save_chunk_cache, cache_path, model_size, eff_chunk, dict(chunk_results), plan)
-
-            errors = await asyncio.gather(*(consume() for _ in range(remaining)))
+        errors = await asyncio.gather(*(consume() for _ in range(remaining)))
         await asyncio.to_thread(_save_chunk_cache, cache_path, model_size, eff_chunk, chunk_results, plan)
         for error in errors:
             if error is not None:

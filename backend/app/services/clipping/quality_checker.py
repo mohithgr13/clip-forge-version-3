@@ -237,7 +237,7 @@ def verify_rendered_clip(
         else:
             try:
                 vol = subprocess.run(
-                    ["ffmpeg", "-i", str(p), "-af", "volumedetect", "-f", "null", "-"],
+                    ["ffmpeg", "-i", str(p), "-map", "0:a:0", "-vn", "-af", "volumedetect", "-f", "null", "-"],
                     capture_output=True, text=True, timeout=25,
                 )
                 m_mean = _VOL_MEAN_RE.search(vol.stderr)

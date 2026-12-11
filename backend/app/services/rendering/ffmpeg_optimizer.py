@@ -20,8 +20,8 @@ _cached_profile: Optional[Dict[str, Any]] = None
 _VOL_MEAN_RE_STR = r"mean_volume:\s*([-\d.]+)\s*dB"
 
 
-def _run_encoder_smoke_test(encoder: str, extra_flags: List[str]) -> Tuple[bool, str]:
-    """Run a tiny 0.2s synthetic encode to prove the driver/hardware really works."""
+def _benchmark_encoder(encoder: str, output_flags: List[str]) -> Tuple[Optional[float], str]:
+    """Time the same short vertical encode with each production preset."""
     cmd = [
         "ffmpeg",
         "-y",
@@ -31,23 +31,24 @@ def _run_encoder_smoke_test(encoder: str, extra_flags: List[str]) -> Tuple[bool,
         "-f",
         "lavfi",
         "-i",
-        "color=c=black:s=640x360:d=0.2:r=25",
+        "testsrc2=s=1080x1920:r=30:d=2",
         "-vf",
-        "format=nv12" if encoder != "libx264" else "format=yuv420p",
+        "format=nv12" if encoder in ("h264_qsv", "h264_mf") else "format=yuv420p",
         "-c:v",
         encoder,
-        *extra_flags,
+        *output_flags,
         "-f",
         "null",
         "-",
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        started = time.perf_counter()
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
         if res.returncode == 0:
-            return True, ""
-        return False, (res.stderr or "").strip()[:240]
-    except Exception as exc:
-        return False, str(exc)[:240]
+            return (time.perf_counter() - started) * 1000, ""
+        return None, (res.stderr or "").strip()[:240]
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)[:240]
 
 
 def _run_hwaccel_decode_test(hwaccel: str) -> bool:
@@ -72,13 +73,13 @@ def detect_hardware_profile(force_refresh: bool = False) -> Dict[str, Any]:
         t0 = time.perf_counter()
         cpu_count = os.cpu_count() or 2
 
-        candidates: List[Tuple[str, str, List[str], List[str]]] = [
-            # (encoder_name, label, test_flags, runtime_output_flags_base)
-            ("h264_nvenc", "NVIDIA NVENC", ["-preset", "p3", "-rc", "vbr", "-cq", "23"], ["-preset", "p3", "-tune", "hq", "-rc", "vbr", "-cq", "22", "-b:v", "0", "-pix_fmt", "yuv420p"]),
-            ("h264_qsv", "Intel Quick Sync (QSV)", ["-preset", "veryfast", "-global_quality", "23"], ["-preset", "veryfast", "-global_quality", "22", "-look_ahead", "0", "-pix_fmt", "nv12"]),
-            ("h264_amf", "AMD AMF", ["-quality", "speed"], ["-quality", "speed", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22", "-pix_fmt", "yuv420p"]),
-            ("h264_mf", "Windows MediaFoundation H.264", ["-rate_control", "quality", "-quality", "75"], ["-rate_control", "quality", "-quality", "80"]),
-            ("libx264", "CPU libx264", ["-preset", "ultrafast"], ["-preset", "veryfast", "-crf", "22", "-threads", "0", "-pix_fmt", "yuv420p"]),
+        candidates: List[Tuple[str, str, List[str]]] = [
+            # (encoder name, label, production output flags)
+            ("h264_nvenc", "NVIDIA NVENC", ["-preset", "p3", "-tune", "hq", "-rc", "vbr", "-cq", "22", "-b:v", "0", "-pix_fmt", "yuv420p"]),
+            ("h264_qsv", "Intel Quick Sync (QSV)", ["-preset", "veryfast", "-global_quality", "22", "-look_ahead", "0", "-pix_fmt", "nv12"]),
+            ("h264_amf", "AMD AMF", ["-quality", "speed", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22", "-pix_fmt", "yuv420p"]),
+            ("h264_mf", "Windows MediaFoundation H.264", ["-rate_control", "quality", "-quality", "80"]),
+            ("libx264", "CPU libx264", ["-preset", "veryfast", "-crf", "22", "-threads", "0", "-pix_fmt", "yuv420p"]),
         ]
 
         preferred = (getattr(settings, "FFMPEG_HW_ENCODER", "auto") or "auto").strip().lower()
@@ -87,25 +88,26 @@ def detect_hardware_profile(force_refresh: bool = False) -> Dict[str, Any]:
         selected_label = "CPU libx264"
         selected_flags = ["-preset", "veryfast", "-crf", "22", "-threads", "0", "-pix_fmt", "yuv420p"]
 
-        # Ordered candidate list respecting explicit user override first if provided
-        ordered = candidates
-        if preferred != "auto":
-            matching = [c for c in candidates if c[0] == preferred]
-            others = [c for c in candidates if c[0] != preferred]
-            ordered = matching + others
-
-        for enc_name, label, test_flags, out_flags in ordered:
-            if enc_name == "libx264":
-                ok, err = _run_encoder_smoke_test(enc_name, test_flags)
-            else:
-                ok, err = _run_encoder_smoke_test(enc_name, test_flags)
-            probe_results[enc_name] = {"available": ok, "label": label, "error": err}
-            if ok and selected_encoder == "libx264" and (preferred == "auto" or preferred == enc_name):
+        # Run probes one at a time so the encoders don't compete for resources.
+        ordered = sorted(candidates, key=lambda candidate: candidate[0] != preferred)
+        fastest_ms = float("inf")
+        for enc_name, label, out_flags in ordered:
+            elapsed_ms, err = _benchmark_encoder(enc_name, out_flags)
+            probe_results[enc_name] = {
+                "available": elapsed_ms is not None,
+                "label": label,
+                "error": err,
+                "elapsed_ms": round(elapsed_ms, 1) if elapsed_ms is not None else None,
+            }
+            if elapsed_ms is None:
+                continue
+            if enc_name == preferred or elapsed_ms < fastest_ms:
                 selected_encoder = enc_name
                 selected_label = label
                 selected_flags = out_flags
-                if preferred != "auto":
-                    break
+                fastest_ms = elapsed_ms
+            if enc_name == preferred:
+                break
 
         hw_decode = None
         pref_dec = (getattr(settings, "FFMPEG_HW_DECODE", "auto") or "auto").strip().lower()

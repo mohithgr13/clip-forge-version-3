@@ -1,7 +1,9 @@
 """ClipForge AI - Users, Plans & Credit Management API Routes"""
+from starlette.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, HTTPException
 from app.schemas.schemas import UserProfile, PlanUpgradeRequest
 from app.api.auth import get_current_user
+from app.core.gemini_usage import gemini_usage
 from app.core.plans import PLANS, get_plan_limits
 from app.core.database import (
     upsert_user,
@@ -40,6 +42,11 @@ async def get_credits(user: dict = Depends(get_current_user)):
         "monthly_uploads_limit": limits["uploads_per_month"],
         "transactions": get_credit_transactions(user["id"], limit=25),
     }
+
+
+@router.get("/gemini-usage")
+async def get_gemini_usage(user: dict = Depends(get_current_user)):
+    return await run_in_threadpool(gemini_usage)
 
 
 @router.post("/upgrade")

@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     GOOGLE_API_KEY: str = ""
     LLM_PROVIDER: str = "gemini"  # "openai" or "gemini"
     LLM_MODEL: str = "gemini-2.0-flash"
+    GEMINI_DAILY_REQUEST_LIMIT: int | None = None
+    GEMINI_CLIP_FIRST: bool = False
     CLIP_AI_REQUEST_TIMEOUT_SECONDS: float = 75.0
 
     # Storage & Database

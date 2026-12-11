@@ -31,6 +31,7 @@ import Sidebar from '@/components/Sidebar';
 import StatusBadge from '@/components/StatusBadge';
 import { YouTubeIcon } from '@/components/Icons';
 import api, { getClips, getCredits, getMediaUrl } from '@/lib/api';
+import GeminiUsage from '@/components/GeminiUsage';
 import { useAuthStore } from '@/lib/store';
 import type { Clip, CreditStatus, ProcessingStatus, Project } from '@/types';
 
@@ -334,6 +335,8 @@ export default function DashboardPage() {
           </div>
 
           {/* ── Row 1: Obsidian Hero Banner + Your Performance ── */}
+          {user && <GeminiUsage />}
+
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             {/* Hero Banner */}
             <section className="lg:col-span-8 cf-dark-card rounded-[28px] p-7 sm:p-8 text-white relative overflow-hidden flex flex-col justify-between min-h-[270px]">

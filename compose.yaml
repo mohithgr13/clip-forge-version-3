@@ -1,0 +1,45 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    env_file:
+      - ./backend/.env
+    environment:
+      API_HOST: 0.0.0.0
+      API_PORT: '8000'
+      CORS_ORIGINS: '["http://localhost:${CLIPFORGE_WEB_PORT:-3000}","http://127.0.0.1:${CLIPFORGE_WEB_PORT:-3000}"]'
+      SQLITE_DB_PATH: /data/clipforge.db
+      UPLOAD_DIR: /data/uploads
+      OUTPUT_DIR: /data/outputs
+      WHISPER_DEVICE: cpu
+      WHISPER_COMPUTE_TYPE: int8
+      FFMPEG_HW_ENCODER: libx264
+      FFMPEG_HW_DECODE: none
+    init: true
+    ports:
+      - "127.0.0.1:${CLIPFORGE_API_PORT:-8000}:8000"
+    volumes:
+      - clipforge-data:/data
+      - whisper-models:/models
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: "http://localhost:${CLIPFORGE_API_PORT:-8000}/api"
+    init: true
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${CLIPFORGE_WEB_PORT:-3000}:3000"
+
+volumes:
+  clipforge-data:
+  whisper-models:

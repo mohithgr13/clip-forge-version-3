@@ -250,6 +250,13 @@ def init_db() -> None:
                 );
                 CREATE INDEX IF NOT EXISTS idx_pipeline_metrics_created ON pipeline_metrics(created_at);
 
+                CREATE TABLE IF NOT EXISTS gemini_daily_usage (
+                    model TEXT NOT NULL,
+                    pacific_day TEXT NOT NULL,
+                    requests_used INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (model, pacific_day)
+                );
+
                 CREATE TABLE IF NOT EXISTS queue_jobs (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL,

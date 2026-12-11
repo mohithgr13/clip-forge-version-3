@@ -21,6 +21,7 @@ import threading
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from weakref import WeakKeyDictionary
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from app.core.config import settings
 from app.services.clipping.face_tracker import analyze_clip_framing, detect_speaker_center
@@ -38,6 +39,16 @@ logger = logging.getLogger(__name__)
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([\d.]+)")
 _SILENCE_END_RE = re.compile(r"silence_end:\s*([\d.]+)")
 _VOL_MEAN_OUT_RE = re.compile(r"mean_volume:\s*([-\d.]+)\s*dB")
+
+
+_render_slots = WeakKeyDictionary()
+
+
+def _render_budget(workers: int) -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    if loop not in _render_slots:
+        _render_slots[loop] = asyncio.Semaphore(workers)
+    return _render_slots[loop]
 
 
 def _escape_ffmpeg_filter_path(path_str: str) -> str:
@@ -1366,6 +1377,8 @@ def _render_once(
         af_tail = "anull"
 
     decode_prefix = build_decode_prefix(src_codec, allow_hw=use_hardware)
+    profile = detect_hardware_profile()
+    filter_threads = str(max(1, profile["cpu_count"] // profile["render_workers"]))
     use_concat = len(keep_spans) > 1
     music_input = ["-stream_loop", "-1", "-i", music_path] if music_path else []
     script_path = Path(output_path).with_suffix(".filter.txt")
@@ -1374,6 +1387,8 @@ def _render_once(
             vf_str = fps_prefix + vf_tail
             cmd = [
                 "ffmpeg",
+                "-filter_threads", filter_threads,
+                "-filter_complex_threads", filter_threads,
                 *decode_prefix,
                 "-ss", f"{start_time:.3f}",
                 "-i", source_path,
@@ -1430,8 +1445,11 @@ def _render_once(
 
             cmd = [
                 "ffmpeg",
+                "-filter_threads", filter_threads,
+                "-filter_complex_threads", filter_threads,
                 *decode_prefix,
                 "-ss", f"{start_time:.3f}",
+                "-t", f"{duration:.3f}",
                 "-i", source_path,
                 *music_input,
                 "-t", f"{duration:.3f}",
@@ -1805,13 +1823,15 @@ async def render_single_clip(
 
         return info
 
-    worker = asyncio.create_task(asyncio.to_thread(render_and_publish))
-    try:
-        info = await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        cancel_event.set()
-        await asyncio.gather(worker, return_exceptions=True)
-        raise
+    profile = await asyncio.to_thread(detect_hardware_profile)
+    async with _render_budget(profile["render_workers"]):
+        worker = asyncio.create_task(asyncio.to_thread(render_and_publish))
+        try:
+            info = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancel_event.set()
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
 
     return {
         "output_path": f"/outputs/{project_id}/{clip_filename}",
@@ -1859,6 +1879,7 @@ async def generate_clip_files(
     export_preset: str = "custom",
     background_music: bool = False,
     filename_prefix: str = "clip",
+    target_count: Optional[int] = None,
 ) -> List[Dict]:
     """
     Generate, quality-verify, and store rendered clip files using a bounded parallel
@@ -1869,12 +1890,13 @@ async def generate_clip_files(
     if not candidates:
         return []
 
-    source_meta = await asyncio.to_thread(_probe_source_meta, source_path)
-    hw_prof = await asyncio.to_thread(detect_hardware_profile)
+    source_meta, hw_prof = await asyncio.gather(
+        asyncio.to_thread(_probe_source_meta, source_path),
+        asyncio.to_thread(detect_hardware_profile),
+    )
     workers = max(1, int(max_workers or hw_prof.get("render_workers", 2)))
-    sem = asyncio.Semaphore(workers)
 
-    total = len(candidates)
+    total = min(len(candidates), target_count) if target_count is not None else len(candidates)
     completed_cnt = 0
     results_by_idx: Dict[int, Dict] = {}
 
@@ -1890,69 +1912,84 @@ async def generate_clip_files(
         clip_filename = f"{filename_prefix}_{clip_num}.mp4"
         thumb_prefix = "thumb" if filename_prefix == "clip" else filename_prefix + "_thumb"
         thumb_filename = f"{thumb_prefix}_{clip_num}.jpg"
-        async with sem:
-            rendered = await render_single_clip(
-                source_path=source_path,
-                project_id=project_id,
-                clip_filename=clip_filename,
-                thumb_filename=thumb_filename,
-                start_time=candidate["start_time"],
-                end_time=candidate["end_time"],
-                preset=preset,
-                aspect_ratio=aspect_ratio,
-                caption_template=caption_template,
-                subtitle_font_size=subtitle_font_size,
-                subtitle_font=subtitle_font,
-                subtitle_text_color=subtitle_text_color,
-                subtitle_highlight_color=subtitle_highlight_color,
-                subtitle_bg_color=subtitle_bg_color,
-                subtitle_outline=subtitle_outline,
-                subtitle_position=subtitle_position,
-                subtitle_animation=subtitle_animation,
-                subtitle_word_highlight=subtitle_word_highlight,
-                add_captions=add_captions,
-                add_zoom=add_zoom,
-                remove_silence=remove_silence,
-                normalize_audio=normalize_audio,
-                max_resolution=max_resolution,
-                watermark=watermark,
-                transcript=transcript,
-                fallback_text=candidate.get("transcript_excerpt", ""),
-                pre_checks=candidate.get("pre_quality_checks"),
-                source_meta=source_meta,
-                export_preset=export_preset,
-                background_music=background_music,
-                keywords=(candidate.get("editorial") or {}).get("keywords"),
-            )
-            return idx, {**candidate, **rendered}
+        rendered = await render_single_clip(
+            source_path=source_path,
+            project_id=project_id,
+            clip_filename=clip_filename,
+            thumb_filename=thumb_filename,
+            start_time=candidate["start_time"],
+            end_time=candidate["end_time"],
+            preset=preset,
+            aspect_ratio=aspect_ratio,
+            caption_template=caption_template,
+            subtitle_font_size=subtitle_font_size,
+            subtitle_font=subtitle_font,
+            subtitle_text_color=subtitle_text_color,
+            subtitle_highlight_color=subtitle_highlight_color,
+            subtitle_bg_color=subtitle_bg_color,
+            subtitle_outline=subtitle_outline,
+            subtitle_position=subtitle_position,
+            subtitle_animation=subtitle_animation,
+            subtitle_word_highlight=subtitle_word_highlight,
+            add_captions=add_captions,
+            add_zoom=add_zoom,
+            remove_silence=remove_silence,
+            normalize_audio=normalize_audio,
+            max_resolution=max_resolution,
+            watermark=watermark,
+            transcript=transcript,
+            fallback_text=candidate.get("transcript_excerpt", ""),
+            pre_checks=candidate.get("pre_quality_checks"),
+            source_meta=source_meta,
+            export_preset=export_preset,
+            background_music=background_music,
+            keywords=(candidate.get("editorial") or {}).get("keywords"),
+        )
+        return idx, {**candidate, **rendered}
 
-    tasks = [asyncio.create_task(_render_one(i, c)) for i, c in enumerate(candidates)]
-    for fut in asyncio.as_completed(tasks):
-        try:
-            idx, item = await fut
-            if item is not None:
-                if on_clip_ready is not None:
-                    cb_res = on_clip_ready(item)
-                    if inspect.isawaitable(cb_res):
-                        await cb_res
-                results_by_idx[idx] = item
-                completed_cnt += 1
-                if progress_callback:
-                    enc = item.get("encoder_used", "hw")
-                    progress_callback(
-                        completed_cnt,
-                        total,
-                        f"Delivered {completed_cnt}/{total} verified clips ({enc}): {item.get('title', 'Clip')[:30]}",
+    candidates_in_order = iter(enumerate(candidates))
+    active = set()
+    try:
+        while len(results_by_idx) < total:
+            # Only start a reserve when a slot won't be filled by an in-flight render.
+            capacity = min(workers, total - len(results_by_idx))
+            while len(active) < capacity:
+                candidate = next(candidates_in_order, None)
+                if candidate is None:
+                    break
+                active.add(asyncio.create_task(_render_one(*candidate)))
+            if not active:
+                break
+            done, active = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                try:
+                    idx, item = task.result()
+                    if item is None:
+                        continue
+                    if on_clip_ready is not None:
+                        cb_res = on_clip_ready(item)
+                        if inspect.isawaitable(cb_res):
+                            await cb_res
+                    results_by_idx[idx] = item
+                    completed_cnt += 1
+                    if progress_callback:
+                        enc = item.get("encoder_used", "hw")
+                        progress_callback(
+                            completed_cnt,
+                            total,
+                            f"Delivered {completed_cnt}/{total} verified clips ({enc}): {item.get('title', 'Clip')[:30]}",
+                        )
+                except FileNotFoundError:
+                    raise RuntimeError(
+                        "FFmpeg not found. Install FFmpeg:\n"
+                        "  Windows: winget install Gyan.FFmpeg  OR  choco install ffmpeg"
                     )
-        except FileNotFoundError:
-            for t in tasks:
-                t.cancel()
-            raise RuntimeError(
-                "FFmpeg not found. Install FFmpeg:\n"
-                "  Windows: winget install Gyan.FFmpeg  OR  choco install ffmpeg"
-            )
-        except Exception as e:
-            completed_cnt += 1
-            logger.warning("Clip candidate failed render or delivery: %s", e)
+                except Exception as exc:
+                    logger.warning("Clip candidate failed render or delivery: %s", exc)
+    finally:
+        for task in active:
+            task.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
 
     return [results_by_idx[i] for i in sorted(results_by_idx.keys())]
